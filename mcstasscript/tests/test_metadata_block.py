@@ -12,11 +12,11 @@ class TestMetadataBlock(unittest.TestCase):
         self.assertEqual(block.name, "mydata")
         self.assertEqual(block.type, "JSON")
         self.assertEqual(block.value, '{"key": "value"}')
-        self.assertEqual(block.source, "instrument")
+        self.assertEqual(block.source, "component-user")
 
     def test_component_source(self):
-        block = MetadataBlock("mydata", "JSON", "{}", source="component")
-        self.assertEqual(block.source, "component")
+        block = MetadataBlock("mydata", "JSON", "{}", source="component-defined")
+        self.assertEqual(block.source, "component-defined")
 
     def test_repr(self):
         block = MetadataBlock("mydata", "JSON", '{"key": "value"}')
@@ -24,7 +24,7 @@ class TestMetadataBlock(unittest.TestCase):
         self.assertIn("MetadataBlock", r)
         self.assertIn("mydata", r)
         self.assertIn("JSON", r)
-        self.assertIn("instrument", r)
+        self.assertIn("component-user", r)
 
     def test_str(self):
         block = MetadataBlock("mydata", "JSON", '{"key": "value"}')
@@ -52,7 +52,7 @@ class TestComponentMetadata(unittest.TestCase):
         self.assertEqual(block.name, "stored")
         self.assertEqual(block.type, "txt")
         self.assertEqual(block.value, "some text")
-        self.assertEqual(block.source, "instrument")
+        self.assertEqual(block.source, "component-user")
 
     def test_add_multiple_METADATA(self):
         self.comp.add_METADATA("a", "JSON", '{"x": 1}')
@@ -101,6 +101,29 @@ class TestComponentMetadata(unittest.TestCase):
         self.comp.add_METADATA("a", "JSON", "{}")
         self.comp.remove_METADATA("a")
         self.assertEqual(self.comp.metadata_list, [])
+
+    def test_defined_metadata_override_warning_and_removal(self):
+        defined = MetadataBlock("shared", "txt", "default",
+                                source="component-defined")
+        self.comp.metadata_list.append(defined)
+        with self.assertWarnsRegex(UserWarning, "overrides component-defined"):
+            self.comp.add_METADATA("shared", "JSON", '{"new": true}')
+        self.assertEqual(self.comp.get_METADATA("shared").source, "component-user")
+        self.assertEqual(self.comp.metadata_type("shared"), "JSON")
+        self.assertEqual(self.comp.metadata_data("shared"), '{"new": true}')
+        with self.assertRaises(ValueError):
+            self.comp.add_METADATA("shared", "txt", "duplicate")
+        self.comp.remove_METADATA("shared")
+        self.assertIs(self.comp.get_METADATA("shared"), defined)
+        self.assertEqual(self.comp.metadata_data("shared"), "default")
+        with self.assertRaisesRegex(ValueError, "component file"):
+            self.comp.remove_METADATA("shared")
+
+    def test_user_override_wins_even_if_definition_is_later(self):
+        self.comp.add_METADATA("shared", "txt", "user")
+        self.comp.metadata_list.append(
+            MetadataBlock("shared", "txt", "default", source="component-defined"))
+        self.assertEqual(self.comp.metadata_data("shared"), "user")
 
 
 class TestQuoteIfNeeded(unittest.TestCase):
@@ -181,7 +204,7 @@ class TestWriteComponentMetadata(unittest.TestCase):
         comp.add_METADATA("instrument_data", "txt", "keep this")
         comp.metadata_list.append(
             MetadataBlock("component_data", "txt", "do not copy",
-                          source="component"))
+                          source="component-defined"))
         output = self._write(comp)
         self.assertIn("METADATA txt instrument_data %{\n", output)
         self.assertNotIn("component_data", output)
