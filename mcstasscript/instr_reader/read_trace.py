@@ -421,6 +421,14 @@ class TraceReader(SectionReader):
 
             self._write_to_file(write_string)
 
+            # Only instance metadata belongs in the generated instrument.
+            for block in getattr(self.current_component, "metadata_list", []):
+                if getattr(block, "source", "component-user") != "component-defined":
+                    self._write_to_file([
+                        f"{self.current_component.name}.add_METADATA("
+                        f"{block.name!r}, {block.type!r}, {block.value!r})\n"
+                    ])
+
             # Write all parameters as attribute updates
             for key in self.current_component.parameter_names:
                 val = getattr(self.current_component, key)

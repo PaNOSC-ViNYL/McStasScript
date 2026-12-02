@@ -378,10 +378,10 @@ def _quote_if_needed(s):
 
 class MetadataBlock:
     """
-    A single METADATA block attached to a component instance.
+    A single instrument or component METADATA block.
 
-    Mirrors the McStas METADATA keyword which allows attaching arbitrary
-    named text (JSON, Python, plain text, etc.) to a component.
+    Mirrors the McStas METADATA keyword for arbitrary named text
+    (JSON, Python, plain text, etc.).
 
     Attributes
     ----------
@@ -391,13 +391,11 @@ class MetadataBlock:
         Free-form type string (e.g. ``"JSON"``, ``"txt"``).
     value : str
         The metadata body text.
-    source : str, default "instrument"
-        Where the metadata was defined. Use ``"component"`` for metadata
-        read from a component file and ``"instrument"`` for metadata defined
-        on an instrument component instance.
+    source : str, default "component-user"
+        One of ``instrument``, ``component-user``, or ``component-defined``.
     """
 
-    def __init__(self, name, type, value, source="instrument"):
+    def __init__(self, name, type, value, source="component-user"):
         self.name = name
         self.type = type
         self.value = value
@@ -411,7 +409,99 @@ class MetadataBlock:
         return f"METADATA {self.type} {self.name}"
 
 
-class Component:
+class MetadataOwner:
+    """Shared operations for metadata owned by an instrument or component."""
+
+    _metadata_source = "instrument"
+
+    def add_METADATA(self, name, type, value):
+        """Add named text to this object, warning on known definition overrides.
+
+        Repeated user-defined names raise ValueError. Component metadata
+        supplied by a definition may be overridden by an instance block.
+        """
+        import warnings
+        if not name or not name.strip():
+            raise ValueError("METADATA name must not be empty")
+        matches = [block for block in self.metadata_list if block.name == name]
+        if any(block.source != "component-defined" for block in matches):
+            raise ValueError(f"A METADATA block named {name!r} already exists on {self.name!r}")
+        if matches:
+            warnings.warn(
+                f"METADATA {name!r} on {self.name!r} overrides component-defined metadata.",
+                stacklevel=2)
+        if self._metadata_source == "component-user":
+            major = getattr(self.__class__, "mccode_version", None)
+            minor = getattr(self.__class__, "mccode_minor_version", None)
+            if (isinstance(major, int) and isinstance(minor, int)
+                    and (major, minor) < (3, 4)):
+                warnings.warn(
+                    f"METADATA requires McStas >= 3.4, but installed version "
+                    f"is {major}.{minor}. The block will still be written.",
+                    stacklevel=2)
+        self.metadata_list.append(MetadataBlock(name, type, value,
+                                                source=self._metadata_source))
+
+    def get_METADATA(self, name):
+        """Return the effective named block, or None if it is not present."""
+        matches = [block for block in self.metadata_list if block.name == name]
+        if not matches:
+            return None
+        return next((block for block in reversed(matches)
+                     if block.source != "component-defined"), matches[-1])
+
+    def remove_METADATA(self, name):
+        """Remove the effective block with the given name."""
+        block = self.get_METADATA(name)
+        if block is None:
+            raise KeyError(f"No METADATA named {name!r} on {self.name!r}")
+        if block.source == "component-defined":
+            raise ValueError(
+                "Cannot remove metadata defined in a component file; "
+                "add a component-user block to override it.")
+        self.metadata_list.remove(block)
+
+    def metadata_type(self, name):
+        """Return the effective block's type."""
+        block = self.get_METADATA(name)
+        if block is None:
+            raise KeyError(f"No METADATA named {name!r} on {self.name!r}")
+        return block.type
+
+    def metadata_data(self, name):
+        """Return the effective block's value."""
+        block = self.get_METADATA(name)
+        if block is None:
+            raise KeyError(f"No METADATA named {name!r} on {self.name!r}")
+        return block.value
+
+    def show_METADATA(self):
+        """Print this object's known metadata blocks."""
+        self._show_METADATA()
+
+    def _show_METADATA(self, indent=""):
+        if not self.metadata_list:
+            print(indent + "No METADATA blocks defined.")
+            return
+        for block in self.metadata_list:
+            overridden = (block.source == "component-defined" and
+                          self.get_METADATA(block.name) is not block)
+            suffix = ", overridden" if overridden else ""
+            print(f"{indent}{block.name} ({block.type}, {block.source}{suffix}):")
+            for line in block.value.splitlines() or [""]:
+                print(indent + "  " + line)
+
+
+def write_metadata_blocks(fo, blocks):
+    """Write metadata blocks in McCode syntax."""
+    for block in blocks:
+        if block.source == "component-defined":
+            continue
+        fo.write(f"METADATA {_quote_if_needed(block.type)} {_quote_if_needed(block.name)} %{{\n")
+        fo.write(block.value + "\n%}\n")
+
+
+class Component(MetadataOwner):
     """
     A class describing a McStas component to be written to an instrument
 
@@ -1050,97 +1140,7 @@ class Component:
 
         print(self.search_statement_list)
 
-    def add_METADATA(self, name, type, value):
-        """
-        Add a METADATA block to this component.
-
-        METADATA blocks can be used to attach arbitrary text (JSON,
-        Python code, plain text, etc.) to a component. A common use
-        case is with the ``File`` component, which writes a METADATA
-        block's content to a file at simulation start.
-
-        Example
-        -------
-        >>> origin.add_METADATA("stored", "text/plain", "Hello from McStasScript")
-        >>> writer = instr.add_component("writer", "File")
-        >>> writer.filename = '"output.txt"'
-        >>> writer.metadatakey = '"Origin:stored"'
-        >>> writer.keep = 1
-
-        Parameters
-        ----------
-        name : str
-            Name of the metadata entry.
-        type : str
-            Free-form type string (e.g. ``"application/json"``, ``"text/plain"``), ideally a valid MIME type.
-        value : str
-            The metadata body text.
-
-        Raises
-        ------
-        ValueError
-            If ``name`` is empty or whitespace-only, or if a METADATA
-            block with the same ``name`` already exists on this component.
-        """
-        if not name or not name.strip():
-            raise ValueError("METADATA name must not be empty")
-        for block in self.metadata_list:
-            if block.name == name:
-                raise ValueError(
-                    f"A METADATA block named {name!r} already exists on "
-                    f"component {self.name!r}")
-        cls = self.__class__
-        major = getattr(cls, "mccode_version", None)
-        minor = getattr(cls, "mccode_minor_version", None)
-        if (isinstance(major, int) and isinstance(minor, int)
-                and (major, minor) < (3, 4)):
-            import warnings
-            warnings.warn(
-                f"METADATA requires McStas >= 3.4, but installed "
-                f"version is {major}.{minor}. The METADATA block "
-                f"will be written to the .instr file but McStas "
-                f"will not be able to parse it.",
-                stacklevel=2)
-        self.metadata_list.append(MetadataBlock(name, type, value,
-                                                 source="instrument"))
-
-    def get_METADATA(self, name):
-        """
-        Get a METADATA block by name.
-
-        Parameters
-        ----------
-        name : str
-            Name of the metadata entry.
-
-        Returns
-        -------
-        MetadataBlock or None
-        """
-        for block in self.metadata_list:
-            if block.name == name:
-                return block
-        return None
-
-    def remove_METADATA(self, name):
-        """
-        Remove a METADATA block by name.
-
-        Parameters
-        ----------
-        name : str
-            Name of the metadata entry.
-
-        Raises
-        ------
-        KeyError
-            If no metadata block with the given name exists.
-        """
-        for i, block in enumerate(self.metadata_list):
-            if block.name == name:
-                del self.metadata_list[i]
-                return
-        raise KeyError(f"No METADATA named {name!r} on component {self.name!r}")
+    _metadata_source = "component-user"
 
     def write_component(self, fo, instrument_search=None):
         """
@@ -1239,16 +1239,7 @@ class Component:
             fo.write(f"JUMP {self.JUMP}\n")
 
         # Write METADATA blocks
-        for block in getattr(self, "metadata_list", []):
-            # Metadata inherited from a component definition belongs to the
-            # component file and must not be copied into a generated instrument.
-            if getattr(block, "source", "instrument") == "component":
-                continue
-            type_str = _quote_if_needed(block.type)
-            name_str = _quote_if_needed(block.name)
-            fo.write(f"METADATA {type_str} {name_str} %{{\n")
-            fo.write(block.value + "\n")
-            fo.write("%}\n")
+        write_metadata_blocks(fo, getattr(self, "metadata_list", []))
 
         if len(self.c_code_after) > 0:
             fo.write(f"\n{self.c_code_after} // From component named {self.name}\n")
@@ -1394,6 +1385,8 @@ class Component:
         if not self.JUMP == "":
             string += "JUMP " + self.JUMP + "\n"
         for block in getattr(self, "metadata_list", []):
+            if block.source == "component-defined":
+                continue
             type_str = _quote_if_needed(block.type)
             name_str = _quote_if_needed(block.name)
             string += f"METADATA {type_str} {name_str} %{{\n"
