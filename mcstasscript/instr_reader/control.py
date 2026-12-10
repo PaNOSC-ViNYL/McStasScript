@@ -1,4 +1,5 @@
 import os
+import re
 
 from mcstasscript.interface.instr import McStas_instr
 from mcstasscript.instr_reader.read_definition import DefinitionReader
@@ -147,6 +148,24 @@ class InstrumentReader:
 
             line = self._get_next_line()
 
+            # Metadata is raw text, not McStas or C code. Consume it before
+            # comment/section handling so its contents cannot change modes.
+            if (not comment_mode and
+                    (not any_mode or (trace_mode and not self.Trace_reader.EXTEND_mode)) and
+                    re.match(r"^\s*METADATA\b", line)):
+                name, metadata_type, value = self._read_metadata(line)
+                if trace_mode:
+                    component = self.Trace_reader.current_component
+                    if component is None:
+                        raise ValueError("METADATA in TRACE has no preceding component")
+                    component.add_METADATA(name, metadata_type, value)
+                else:
+                    self.Instr.add_METADATA(name, metadata_type, value)
+                    self.Definition_reader._write_to_file([
+                        f"{self.instr_name}.add_METADATA({name!r}, {metadata_type!r}, {value!r})\n"
+                    ])
+                continue
+
             # Find appropriate mode
             if line.strip().startswith("DEFINE INSTRUMENT") and not any_mode:
                 definition_mode = True
@@ -222,6 +241,34 @@ class InstrumentReader:
             # Stop comment mode when end of comment block reached
             if "*/" in line.strip():
                 comment_mode = False
+
+    def _read_metadata(self, line):
+        """Read a metadata header and raw payload, removing delimiter newlines."""
+        token = r'("(?:\\.|[^"\\])*"|[^\s%]+)'
+        match = re.match(r'^\s*METADATA\s+' + token + r'\s+' + token +
+                         r'\s*%\{', line)
+        if not match:
+            raise ValueError("Invalid METADATA header: " + line.rstrip())
+
+        def unquote(value):
+            if value.startswith('"'):
+                return re.sub(r'\\(["\\])', r'\1', value[1:-1])
+            return value
+
+        metadata_type, name = map(unquote, match.groups())
+        payload = line[match.end():]
+        while "%}" not in payload:
+            if self.line_index >= self.file_length:
+                raise ValueError("Unterminated METADATA block")
+            payload += self._get_next_line()
+        payload, trailing = payload.split("%}", 1)
+        if trailing.strip() and not trailing.lstrip().startswith("//"):
+            raise ValueError("Unexpected text after METADATA block")
+        if payload.startswith("\n"):
+            payload = payload[1:]
+        if payload.endswith("\n"):
+            payload = payload[:-1]
+        return name, metadata_type, payload
 
     def update_file_name(self):
         """
